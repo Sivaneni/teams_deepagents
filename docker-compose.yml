@@ -1,0 +1,24 @@
+# Postgres for LangGraph checkpoints (conversation memory + pending approvals).
+#   docker compose up -d
+#   DATABASE_URL=postgresql://agent:agent@localhost:5433/agent
+services:
+  postgres:
+    image: postgres:17
+    container_name: teams-deepagent-pg
+    environment:
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: agent
+      POSTGRES_DB: agent
+    ports:
+      - "5433:5432"   # host 5433 so it won't clash with a local Postgres on 5432
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent -d agent"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pgdata:

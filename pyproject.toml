@@ -1,0 +1,15 @@
+[project]
+name = "teams-deepagent"
+version = "0.1.0"
+description = "Self-hosted LangChain deep agent exposed as a Microsoft Teams bot (M365 Agents SDK)"
+requires-python = ">=3.12"
+dependencies = [
+    "deepagents>=0.7.54",
+    "langchain-openai>=1.8.11",
+    "langgraph-checkpoint-postgres>=3.3.0",
+    "microsoft-agents-authentication-msal>=1.11.0",
+    "microsoft-agents-hosting-aiohttp>=1.11.0",
+    "microsoft-agents-hosting-teams>=1.11.0",
+    "psycopg[binary,pool]>=3.3.10",
+    "python-dotenv>=1.2.4",
+]
