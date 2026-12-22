@@ -923,11 +923,11 @@ def run_validation(record: Item, data: bytes, o: Options, split: str, max_record
     records = []
     if split == "newline":
         chunks, pos = [], 0
-        for line in data.split(b"\n"):
-            line = line[:-1] if line.endswith(b"\r") else line
+        for raw_line in data.split(b"\n"):
+            line = raw_line[:-1] if raw_line.endswith(b"\r") else raw_line
             if line:
                 chunks.append((pos, line))
-            pos += len(line) + 1
+            pos += len(raw_line) + 1
         for n, (pos, chunk) in enumerate(chunks[:max_records], 1):
             records.append(_one(record, chunk, o, n, pos))
         return records
@@ -1109,12 +1109,12 @@ def validate_bytes(copybook_text: str, data: bytes, *, codepage: str = "auto", e
     elif body[:4] in (b"RFH ", bytes.fromhex("D9C6C840")):
         notes.append("data starts with an MQRFH2 header - rerun with skip_rfh2")
     if split == "auto":
-        if not _has_odo(rec) and rec.size and len(body) > rec.size and len(body) % rec.size == 0:
+        if b"\n" in body and not cp.ebcdic:   # a text file: one record per line (CR/LF stripped)
+            split = "newline"
+            notes.append("text with line breaks - validating one record per line")
+        elif not _has_odo(rec) and rec.size and len(body) > rec.size and len(body) % rec.size == 0:
             split = "fixed"
             notes.append(f"data is {len(body) // rec.size} x {rec.size} bytes - validating as fixed-length records")
-        elif b"\n" in body and not cp.ebcdic and len(body) != rec.size:
-            split = "newline"
-            notes.append("ASCII data with line breaks - validating one record per line")
         else:
             split = "single"
     records = run_validation(rec, body, opts, split, max_records)

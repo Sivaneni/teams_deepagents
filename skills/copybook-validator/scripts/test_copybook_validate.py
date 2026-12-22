@@ -317,6 +317,23 @@ def test_edge_cases():
     assert "IS-HEADER" in str(field(js, "HEADER-REC.REC-TYPE")["messages"])
 
 
+def test_text_file_crlf_one_record_per_line():
+    """A .txt message saved on Windows: CR/LF line ends, SIGN LEADING SEPARATE, digits-only fields."""
+    cpy = write("clm.cpy", """
+       01  CLM-REC.
+           05  CLM-ID      PIC X(5).
+           05  BILLED-AMT  PIC S9(10) SIGN LEADING SEPARATE.
+           05  CLAIM-NO    PIC 9(8).
+""")
+    rec1, rec2, rec3 = b"J0001+0000641600" + b"00001234", b"J0002-0000013400" + b"00005678", b"J0003+00000089O0" + b"00009999"
+    rc, js = validate_json(cpy, rec1 + b"\r\n" + rec2 + b"\r\n" + rec3 + b"\r\n", "--codepage", "ascii")
+    assert [r["status"] for r in js["records"]] == ["VALID", "VALID", "INVALID"], js["records"]
+    assert [r["file_offset"] for r in js["records"]] == [0, 26, 52]
+    assert field(js, "CLM-REC.BILLED-AMT", 1)["value"] == -13400
+    rc, js = validate_json(cpy, rec1 + b"\r\n", "--codepage", "ascii")     # single record + CRLF
+    assert rc == 0 and len(js["records"]) == 1
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_")]
     failed = 0

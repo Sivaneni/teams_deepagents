@@ -37,6 +37,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
 
+import message_files
+
 MEMORY_DIR = "/memories/"
 SKILLS_DIR = Path(__file__).parent / "skills"
 MAX_TOOL_OUTPUT = 7000  # keep tool results readable for the model and Teams
@@ -166,10 +168,26 @@ async def copybook_layout(copybook: str, runtime: ToolRuntime[TeamsContext], rec
         return f"ERROR: {exc}"
 
 
+def list_message_files(folder: str = "", pattern: str = "*") -> str:
+    """List message files the bot may read (allow-listed MESSAGE_DIRS), newest first.
+
+    Args:
+        folder: an allowed folder alias, optionally with a sub-folder, e.g. "dumps" or
+            "dumps/2026-12-22". Empty = all allowed folders.
+        pattern: file name pattern, e.g. "*.bin" or "ORDER*". Default "*".
+    """
+    try:
+        return _cap(message_files.listing(folder, pattern or "*"))
+    except OSError as exc:
+        return f"ERROR: {exc}"
+
+
 async def validate_copybook_data(
     copybook: str,
     runtime: ToolRuntime[TeamsContext],
     data_hex: str = "",
+    data_path: str = "",
+    data_format: str = "auto",
     data_text: str = "",
     codepage: str = "auto",
     mq_encoding: int | None = None,
@@ -183,7 +201,12 @@ async def validate_copybook_data(
     Args:
         copybook: copybook text pasted by the user, or the name of a stored copybook
             (e.g. "CUSTREC" -> /memories/copybooks/CUSTREC.cpy).
-        data_hex: the record bytes as hex (spaces / 0x / newlines allowed). Preferred input.
+        data_hex: the record bytes as hex pasted in the chat (spaces / 0x / newlines allowed).
+        data_path: a message file on the bot server instead of pasted data: "alias/sub/file.bin",
+            an absolute path inside an allowed folder, or a wildcard ("dumps/today/*.bin")
+            to validate several files. See list_message_files.
+        data_format: for data_path: auto (the file as stored, e.g. a .txt message; .hex files are
+            decoded from hex), or hex to force hex decoding.
         data_text: the record as plain text, used only when no hex is available.
         codepage: cp037, cp500, cp1047, cp1140, ascii, cp1252, utf-8, or auto (guess).
         mq_encoding: MQMD Encoding: 273 or 785 = big-endian mainframe (default), 546 = little-endian.
@@ -194,6 +217,12 @@ async def validate_copybook_data(
     """
     try:
         text, source = await _resolve_copybook(copybook, runtime)
+        note = ""
+        if data_path.strip():
+            files = message_files.resolve(data_path)
+            return _cap(_validate_files(text, source, files, data_format, codepage=codepage,
+                                        mq_encoding=mq_encoding, record=record or None,
+                                        skip_rfh2=skip_rfh2, prefer=prefer or (), only_errors=only_errors))
         if data_hex.strip():
             clean = re.sub(r"[^0-9A-Fa-f]", "", data_hex.replace("0x", "").replace("0X", ""))
             if len(clean) % 2:
@@ -202,16 +231,49 @@ async def validate_copybook_data(
         elif data_text:
             cp_name = "latin-1" if codepage == "auto" else codepage
             data, name, codepage = CV.Codepage(cp_name).encode(data_text), "text from chat", cp_name
+            note = ("NOTE: data was pasted as text. Teams can collapse repeated spaces and wrap lines, "
+                    "which shifts every later field. If errors start at an offset, ask for a file "
+                    "(data_path) or hex instead.\n")
         else:
-            return "ERROR: give data_hex (preferred) or data_text"
+            return "ERROR: give data_path (a file), data_hex (pasted hex) or data_text"
         if len(data) > 1_000_000:
             return "ERROR: data larger than 1 MB - validate it outside Teams with the CLI script"
         info, records = CV.validate_bytes(
             text, data, codepage=codepage, mq_encoding=mq_encoding, record=record or None,
             skip_rfh2=skip_rfh2, prefer=prefer or (), copybook_name=source, data_name=name, max_records=200)
-        return _cap(CV.report_text(info, records, only_errors=only_errors))
-    except (ValueError, CV.CopybookError) as exc:
+        return _cap((note if data_text and not data_hex.strip() else "")
+                    + CV.report_text(info, records, only_errors=only_errors))
+    except (ValueError, CV.CopybookError, OSError) as exc:
         return f"ERROR: {exc}"
+
+
+def _validate_files(copybook_text: str, source: str, files: list, data_format: str, *, only_errors: bool,
+                    **opts) -> str:
+    """One file: full report. Several files: a summary table, then details of the failing ones."""
+    reports, rows = [], []
+    for f in files:
+        name = message_files.display(f)
+        try:
+            data, how = message_files.read(f, data_format)
+            info, records = CV.validate_bytes(copybook_text, data, copybook_name=source,
+                                              data_name=f"{name} ({how})", max_records=200, **opts)
+        except (ValueError, CV.CopybookError, OSError) as exc:
+            rows.append(f"| {name} | - | - | ERROR: {exc} |")
+            reports.append(f"### {name}\nERROR: {exc}")
+            continue
+        bad = sum(1 for r in records if r["status"] == "INVALID")
+        errs, warns = sum(r["errors"] for r in records), sum(r["warnings"] for r in records)
+        rows.append(f"| {name} | {len(data):,} | {len(records)} | "
+                    f"{'INVALID' if bad else 'VALID'} ({errs} err, {warns} warn) |")
+        if len(files) == 1 or bad:
+            reports.append(CV.report_text(info, records, only_errors=only_errors))
+    if len(files) == 1:
+        return reports[0]
+    head = [f"Validated {len(files)} file(s) against {source}", "",
+            "| File | Bytes | Records | Result |", "|---|---|---|---|", *rows]
+    if reports:
+        head += ["", "Details of failing files:", *reports]
+    return "\n".join(head)
 
 
 SYSTEM_PROMPT = f"""You are a helpful assistant used from Microsoft Teams.
@@ -233,7 +295,10 @@ conversations. Treat them as the team runbook:
 ## Copybook validation
 For COBOL copybook / mainframe / MQ record questions, follow the copybook-validator skill and use
 the copybook_layout and validate_copybook_data tools. Copybooks may be stored in
-{MEMORY_DIR}copybooks/.
+{MEMORY_DIR}copybooks/. When the user points to a message file or folder instead of pasting
+data, pass it as data_path (list_message_files shows what's there).
+Keep the conversation small: never paste a whole copybook, layout or record back to the user,
+and summarise long tool results.
 """
 
 
@@ -243,7 +308,12 @@ def build_model():
         from fake_model import FakeDeepAgentModel
         return FakeDeepAgentModel()
     # "openai:..." honours OPENAI_API_KEY / OPENAI_BASE_URL (OpenRouter, vLLM, Ollama, ...)
-    return init_chat_model(name)
+    model = init_chat_model(name, max_retries=int(os.getenv("MODEL_MAX_RETRIES", "5")))  # backs off on 429
+    # deepagents summarises old conversation at 85% of max_input_tokens. Unknown models (e.g. via a
+    # LiteLLM gateway) default to 170k tokens - far above a 50k tokens/min key. Cap it explicitly.
+    budget = int(os.getenv("MODEL_MAX_INPUT_TOKENS", "16000"))
+    model.profile = {**(model.profile or {}), "max_input_tokens": budget}
+    return model
 
 
 def build_agent(checkpointer: BaseCheckpointSaver, store: BaseStore | None = None):
@@ -261,7 +331,7 @@ def build_agent(checkpointer: BaseCheckpointSaver, store: BaseStore | None = Non
     return create_deep_agent(
         model=build_model(),
         tools=[get_current_time, send_notification, save_team_note,
-               copybook_layout, validate_copybook_data],
+               copybook_layout, validate_copybook_data, list_message_files],
         skills=["/skills/"],
         system_prompt=SYSTEM_PROMPT,
         interrupt_on={
@@ -269,8 +339,11 @@ def build_agent(checkpointer: BaseCheckpointSaver, store: BaseStore | None = Non
             "save_team_note": {"allowed_decisions": ["approve", "reject"]},
         },
         # built-in file tools may READ team memory but never WRITE it
-        permissions=[FilesystemPermission(operations=["write"], paths=[f"{MEMORY_DIR}**", "/skills/**"],
-                                          mode="deny")],
+        permissions=[
+            FilesystemPermission(operations=["write"], paths=[f"{MEMORY_DIR}**", "/skills/**"], mode="deny"),
+            # copybooks can be huge: the copybook tools read them directly, never via read_file/grep
+            FilesystemPermission(operations=["read"], paths=[f"{MEMORY_DIR}copybooks/**"], mode="deny"),
+        ],
         backend=backend,
         store=store,
         context_schema=TeamsContext,

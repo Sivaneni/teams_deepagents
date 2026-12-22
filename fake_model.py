@@ -8,6 +8,8 @@ Behaviour:
   * "layout <copybook>"        -> copybook_layout
   * "check <copybook> <hex>"   -> validate_copybook_data (cp037)
   * "read <path>"              -> read_file (e.g. read /skills/copybook-validator/SKILL.md)
+  * "checkfile <copybook> <p>" -> validate_copybook_data with data_path (file / wildcard)
+  * "files [folder]"           -> list_message_files
   * "recall <word>"            -> greps the shared team memory for <word>
   * anything else              -> echoes back, so you can check per-conversation memory
 """
@@ -34,6 +36,11 @@ class FakeDeepAgentModel(BaseChatModel):
         last = messages[-1]
         humans = [m for m in messages if isinstance(m, HumanMessage)]
 
+        last_text = str(getattr(last, "content", ""))
+        if isinstance(last, HumanMessage) and "summar" in last_text.lower() and len(last_text) > 1500:
+            # deepagents' summarisation call: answer briefly like a real model would
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(
+                content="(fake summary) Earlier turns: the user pasted long hex data several times."))])
         if isinstance(last, ToolMessage):
             msg = AIMessage(content=f"Done. Tool result: {last.content}")
         else:
@@ -51,6 +58,12 @@ class FakeDeepAgentModel(BaseChatModel):
                 }])
             elif low.startswith("layout "):
                 msg = _call("copybook_layout", {"copybook": text.split(None, 1)[1]})
+            elif low.startswith("checkfile "):
+                parts = text.split(None, 2)
+                msg = _call("validate_copybook_data", {"copybook": parts[1], "data_path": parts[2] if len(parts) > 2 else "",
+                                                       "codepage": "cp037"})
+            elif low == "files" or low.startswith("files "):
+                msg = _call("list_message_files", {"folder": text[6:].strip()})
             elif low.startswith("check "):
                 parts = text.split(None, 2)
                 msg = _call("validate_copybook_data", {"copybook": parts[1], "data_hex": parts[2] if len(parts) > 2 else "",

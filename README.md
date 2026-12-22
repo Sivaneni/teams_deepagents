@@ -55,6 +55,7 @@ Azure Bot (Bot Connector) ──► https://<your-host>/api/messages ──► a
 | `cards.py` | Approve/Reject Adaptive Card shown when a tool needs approval |
 | `fake_model.py` | Scripted model for testing (`MODEL=fake`), no API key needed |
 | `docker-compose.yml` | Postgres 17 on `127.0.0.1:5433` for thread memory and team memory |
+| `message_files.py` | Read-only access to message files in the allow-listed `MESSAGE_DIRS` folders |
 | `seed_memory.py` | Loads SOPs into `/memories/sops/`, or copybooks into `/memories/copybooks/` (`--into copybooks`) |
 | `show_threads.py` | Lists stored conversations and team memory, and prints one conversation |
 | `build_teams_app.py` | Builds the Teams app package (`manifest.json` + icons → ZIP) |
@@ -107,6 +108,8 @@ agentsplayground -e http://localhost:3978/api/messages -c msteams
 | `hello`, then `hello again` | Echo plus a growing message count (thread memory) |
 | `notify alice deploy is done` | **Approval card** for `send_notification`. Approve runs it; Reject (with a reason) cancels it |
 | Any text while a card is open | "Please Approve or Reject the pending request first." |
+| `/context` (or `/usage`) | Size of this conversation's history in tokens |
+| `/reset` | Clears this conversation's history and pending approvals (team memory is kept) |
 | `@Bot hi` in the Team/Group scope | The mention is stripped before the agent sees it |
 | `slow question` | Takes about 20 s (simulates a long run) |
 | `recall rollout` (after [seeding](#load-sops--runbooks)) | Finds the SOP line in `/memories/sops/rfq-poller.md` |
@@ -132,6 +135,10 @@ LiteLLM 401 entry in [Troubleshooting](#9-troubleshooting).
 | `OPENAI_API_KEY` | `sk-...` | For any OpenAI-compatible endpoint |
 | `OPENAI_BASE_URL` | `https://openrouter.ai/api/v1` | OpenRouter, KodeKloud gateway, vLLM, Ollama (`http://localhost:11434/v1`) |
 | `DATABASE_URL` | `postgresql://agent:agent@127.0.0.1:5433/agent` | Unset = in-memory (lost on restart). Use `127.0.0.1`, not `localhost`, on Windows |
+| `MESSAGE_DIRS` | `dumps=D:\mq_messages;share=\\srv\mq` | Folders the bot may read message files from (read-only). Optional `alias=` prefix per folder |
+| `MESSAGE_MAX_MB` | `10` | Largest message file the bot will read |
+| `MODEL_MAX_INPUT_TOKENS` | `16000` | Token budget per model call; older conversation is summarised at 85%. Keep it at about 1/3 of your gateway's tokens-per-minute limit |
+| `MODEL_MAX_RETRIES` | `5` | Retries with back-off on 429 / transient errors |
 | `MEMORY_DEFAULT_TEAM` | `default` | Team-memory scope for personal chats, group chats and the Playground |
 | `PORT` / `HOST` | `3978` / `localhost` | Where the bot listens |
 | `REPLY_MODE` | `inline` / `background` | Default: `inline` without an App ID, `background` with one |
@@ -293,7 +300,8 @@ agent calls two in-process tools, so no shell access is involved:
 | Tool | What it does |
 |---|---|
 | `copybook_layout(copybook, record?)` | Start, end, length and PIC of every field |
-| `validate_copybook_data(copybook, data_hex \| data_text, codepage, mq_encoding, record, skip_rfh2, prefer, only_errors)` | Validates and returns a report (only problem fields by default, capped at 7,000 chars) |
+| `list_message_files(folder?, pattern?)` | Message files the bot may read, newest first |
+| `validate_copybook_data(copybook, data_path \| data_hex \| data_text, codepage, mq_encoding, record, skip_rfh2, prefer, only_errors)` | Validates and returns a report (only problem fields by default, capped at 7,000 chars). A wildcard `data_path` validates several files: a summary table plus details of the failing ones |
 
 `copybook` is either the copybook text pasted in the chat, or the name of a stored copybook.
 Store copybooks once per team:
@@ -304,8 +312,32 @@ uv run seed_memory.py "19:abc@thread.tacv2" ./copybooks --into copybooks
 After that, people in Teams can write: *"check this against CUSTREC, CCSID 37: F1F2F3F4..."*.
 The agent looks up `/memories/copybooks/CUSTREC.cpy`. The name is case-insensitive; `.cpy`/`.cbl`/`.cob` are optional.
 
-Data comes in as a **hex string** pasted in the chat (from RFHUtil, MQ Explorer or a dump), up to
-1 MB. The skill tells the agent which inputs to ask for (code page from the CCSID, MQ Encoding,
+#### Validate files by path (instead of pasting the data)
+Allow-list the folders that hold your message files in `.env` and restart the bot:
+```dotenv
+MESSAGE_DIRS=dumps=D:\mq_messages;share=\\fileserver\mq\exports
+```
+Then in Teams:
+- *"Validate dumps/2026-12-22/msg001.txt against PCLM_ACF, it's ASCII"*
+- *"Check every .txt file in dumps/2026-12-22 against PCLM_ACF"* → wildcard → a summary table
+- *"Validate the latest message in dumps against PCLM_ACF"* → the agent lists the files first
+- *"Validate D:\mq_messages\msg001.txt ..."* → absolute paths work if they're inside an allowed folder
+
+This is the same as RFHUtil's "browse to the saved message, apply the copybook". The file is
+validated **exactly as saved**, whatever its extension (`.txt` normally). A text file with several
+lines is validated one record per line (CR/LF stripped). Only `.hex` files (a hex dump as text)
+are decoded from hex first. The `.bin` files under `skills/copybook-validator/examples/` are just
+EBCDIC test samples.
+
+**Safety:** the bot reads **only** inside `MESSAGE_DIRS`, read-only. It refuses `..`, paths
+outside the folders, and symlinks or junctions that point outside. The size limit is
+`MESSAGE_MAX_MB` (default 10), and a wildcard can match at most 50 files. The paths are on the
+**machine that runs the bot**, not on the user's PC. In production, point it at a shared or
+mounted folder that the bot's service account can read.
+
+#### Pasted data
+Data can also come in as a **hex string** pasted in the chat (from RFHUtil, MQ Explorer or a dump),
+up to 1 MB. The skill tells the agent which inputs to ask for (code page from the CCSID, MQ Encoding,
 RFH2 header), how to read the findings, and to quote only the failing fields, never whole
 records (customer/patient data).
 
@@ -314,7 +346,7 @@ The same validator also runs from the command line, outside Teams:
 python skills/copybook-validator/scripts/copybook_validate.py layout   skills/copybook-validator/examples/CUSTREC.cpy
 python skills/copybook-validator/scripts/copybook_validate.py validate skills/copybook-validator/examples/CUSTREC.cpy \
        skills/copybook-validator/examples/customer_bad_ebcdic.bin --codepage cp037 --only-errors
-python skills/copybook-validator/scripts/test_copybook_validate.py      # 11/11 passed
+python skills/copybook-validator/scripts/test_copybook_validate.py      # 12/12 passed
 ```
 
 **Add another skill:** create `skills/<name>/SKILL.md` with `name:` and `description:` frontmatter
@@ -455,10 +487,13 @@ Teams → **Apps** → **Manage your apps** → **Upload an app** → **Upload a
 | Web Chat: `Failed to send activity: bot returned an error`, `httpStatusCode: 404` | Endpoint isn't exactly `/api/messages`, an old tunnel URL, or the tunnel isn't forwarding | Fix the endpoint and click **Apply**. `devtunnel show teams-deepagent` (port 3978?). Check the **Inspect** URL |
 | `401` on Web Chat traffic in the tunnel inspector | Credentials don't match the bot | CLIENTID/TENANTID from this bot's Configuration page, secret **Value**, restart the app |
 | Teams `InvalidUserId` / "Incorrect bot configuration" | `botId` ≠ App ID, Teams channel off, or wrong cloud | Rebuild the package from the correct `.env`, enable the Teams channel, Single Tenant app |
+| `429 - Rate limit exceeded ... Limit type: tokens`, then every later message in that chat fails too | The gateway's tokens-per-minute limit (KodeKloud: 50,000/min). Every model call re-sends the whole conversation, so a long pasted message or a big copybook/layout in the chat makes each call huge, and the chat stays "poisoned" | Type **`/reset`** in that chat. Give messages as a **file path** (`data_path`), not pasted text. Keep `MODEL_MAX_INPUT_TOKENS` at about 1/3 of the per-minute limit (16000 for 50k). Ask for a higher limit for real use |
 | `Sorry, the agent failed: Error code: 401 ... Invalid proxy server token ... LiteLLM_VerificationTokenTable` | The LLM gateway (LiteLLM, e.g. KodeKloud) rejected the API key. Often a **stale `OPENAI_API_KEY` in Windows/shell** overrode `.env` (now fixed with `override=True`), or the key expired | `echo "${OPENAI_API_KEY: -4}"` vs `.env`. Get a fresh key. Test: `curl $OPENAI_BASE_URL/models -H "Authorization: Bearer <key>"` |
 | `Invalid namespace label ... cannot contain periods` | Teams IDs contain `.` | Already handled in `safe_component()` |
 | `copybook 'X' not found. Stored for this team: ...` | Copybook not loaded for this team (or a different team ID) | `uv run seed_memory.py <team> <folder> --into copybooks`, or paste the copybook text |
 | `hex data has an odd number of digits` | Hex was cut when it was copied | Copy the full hex again |
+| `No message folders are configured` | `MESSAGE_DIRS` is missing | Add `MESSAGE_DIRS=dumps=D:\mq_messages` to `.env`, restart |
+| `... is outside the allowed folders` / `no file matches` | The path isn't under `MESSAGE_DIRS`, or a typo/alias mismatch | Ask the agent to list the files (`list_message_files`), or add the folder to `MESSAGE_DIRS` |
 | Copybook validation: everything wrong from one offset | Header before the record, or a different copybook version | `skip_rfh2`, compare `layout` with the producer's copybook |
 | `permission denied for write on /memories/...` | Expected: the agent may not write team memory directly | It must use `save_team_note` (approval) |
 | Agent never saves notes (real model) | That's the model's choice; small models follow instructions less reliably | Ask it explicitly ("save this for the team"), or use a stronger model |

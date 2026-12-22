@@ -131,6 +131,28 @@ async def send_proactive(ref: ConversationReference, identity: ClaimsIdentity, a
     )
 
 
+def friendly_error(exc: Exception) -> str:
+    text = str(exc)
+    if "429" in text or "rate limit" in text.lower() or "RateLimit" in type(exc).__name__:
+        return ("The LLM gateway's rate/token limit was hit (HTTP 429). Wait a minute and try again. "
+                "If this keeps happening in this chat, the conversation has grown too large: type "
+                "`/reset` to start it fresh. For big messages, use a file path instead of pasting.")
+    if ("ContextOverflow" in type(exc).__name__ or "input budget" in text
+            or ("context" in text.lower() and ("length" in text.lower() or "too long" in text.lower()))):
+        return "The conversation is too long for the model. Type `/reset` to start it fresh."
+    return f"Sorry, the agent failed: {text[:500]}"
+
+
+async def conversation_size(thread_id: str) -> str:
+    from langchain_core.messages.utils import count_tokens_approximately
+    state = await AGENT.aget_state({"configurable": {"thread_id": thread_id}})
+    msgs = state.values.get("messages", []) if state.values else []
+    tokens = count_tokens_approximately(msgs) if msgs else 0
+    return (f"This conversation: {len(msgs)} message(s), about {tokens:,} tokens of history "
+            f"(+ ~5,000 tokens of instructions and tools on every model call). "
+            "Type `/reset` to clear it.")
+
+
 async def compute_reply(thread_id: str, payload, context: TeamsContext):
     """Run the deep agent; return a text reply or an approval card."""
     config = {"configurable": {"thread_id": thread_id}}
@@ -146,7 +168,7 @@ async def compute_reply(thread_id: str, payload, context: TeamsContext):
             return MessageFactory.text(content or "(no response)")
         except Exception as exc:  # report to the user instead of failing silently
             log.exception("agent run failed")
-            return MessageFactory.text(f"Sorry, the agent failed: {exc}")
+            return MessageFactory.text(friendly_error(exc))
 
 
 async def _run_in_background(ref, identity, thread_id, payload, context) -> None:
@@ -181,7 +203,8 @@ async def on_members_added(ctx: TurnContext, _state: TurnState):
             await ctx.send_activity(
                 "Hi! I'm a deep agent with shared team memory. I can also check mainframe/MQ "
                 "data against a COBOL copybook: paste the copybook (or name a stored one) and the hex. "
-                "Try `/memory` to list team notes and copybooks."
+                "Commands: `/memory` (team notes and copybooks), `/context` (conversation size), "
+                "`/reset` (clear this conversation)."
             )
 
 
@@ -213,6 +236,17 @@ async def on_message(ctx: TurnContext, _state: TurnState):
         return
     if text.lower() in ("/memory", "memory"):
         await ctx.send_activity(await list_team_memory(team_of(activity)))
+        return
+    if text.lower() in ("/reset", "/clear", "/new"):
+        if _lock(thread_id).locked():
+            await ctx.send_activity("A run is still in progress here; try `/reset` again in a moment.")
+            return
+        await AGENT.checkpointer.adelete_thread(thread_id)
+        await ctx.send_activity("Conversation cleared: history and pending approvals are gone. "
+                                "Team memory and copybooks are kept.")
+        return
+    if text.lower() in ("/context", "/usage", "/size"):
+        await ctx.send_activity(await conversation_size(thread_id))
         return
     if await pending_actions(thread_id):
         await ctx.send_activity("Please Approve or Reject the pending request first.")
