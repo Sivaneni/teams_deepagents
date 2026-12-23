@@ -10,6 +10,8 @@ Behaviour:
   * "read <path>"              -> read_file (e.g. read /skills/copybook-validator/SKILL.md)
   * "checkfile <copybook> <p>" -> validate_copybook_data with data_path (file / wildcard)
   * "files [folder]"           -> list_message_files
+  * "mailreq <claim>"          -> send_datacopy_request (approval card)
+  * "mailcheck <claim>"        -> check_datacopy_reply
   * "recall <word>"            -> greps the shared team memory for <word>
   * anything else              -> echoes back, so you can check per-conversation memory
 """
@@ -58,6 +60,10 @@ class FakeDeepAgentModel(BaseChatModel):
                 }])
             elif low.startswith("layout "):
                 msg = _call("copybook_layout", {"copybook": text.split(None, 1)[1]})
+            elif low.startswith("mailreq "):
+                msg = _call("send_datacopy_request", {"claim_id": text.split()[1]})
+            elif low.startswith("mailcheck "):
+                msg = _call("check_datacopy_reply", {"claim_id": text.split()[1]})
             elif low.startswith("checkfile "):
                 parts = text.split(None, 2)
                 msg = _call("validate_copybook_data", {"copybook": parts[1], "data_path": parts[2] if len(parts) > 2 else "",

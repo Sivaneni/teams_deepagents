@@ -55,6 +55,8 @@ Azure Bot (Bot Connector) ──► https://<your-host>/api/messages ──► a
 | `cards.py` | Approve/Reject Adaptive Card shown when a tool needs approval |
 | `fake_model.py` | Scripted model for testing (`MODEL=fake`), no API key needed |
 | `docker-compose.yml` | Postgres 17 on `127.0.0.1:5433` for thread memory and team memory |
+| `mail_bridge.py` | Data copy request mail + reply lookup (Outlook desktop via COM, or a folder for tests) |
+| `mail_check.py` | Checks the Outlook mail setup on Windows (`uv run mail_check.py`) |
 | `message_files.py` | Read-only access to message files in the allow-listed `MESSAGE_DIRS` folders |
 | `seed_memory.py` | Loads SOPs into `/memories/sops/`, or copybooks into `/memories/copybooks/` (`--into copybooks`) |
 | `show_threads.py` | Lists stored conversations and team memory, and prints one conversation |
@@ -352,6 +354,39 @@ python skills/copybook-validator/scripts/test_copybook_validate.py      # 12/12 
 **Add another skill:** create `skills/<name>/SKILL.md` with `name:` and `description:` frontmatter
 (the name must match the folder name). Add a tool in `agent.py` if the skill needs to run code;
 the agent has no shell.
+
+### Mail: data copy request (Missing BO SOP) – Outlook POC
+
+Two tools for SOP step 7. The agent sends the request mail **only after Approve** on a card that
+shows To / From / Subject, then checks the shared mailbox for the answer:
+
+| Tool | What it does |
+|---|---|
+| `send_datacopy_request(claim_id, details?)` | Mails `MAIL_DATACOPY_TO` with subject `[MISSING-BO][<claim>] Data copy request PROD -> PFIX` (approval card) |
+| `check_datacopy_reply(claim_id)` | Finds mails in the shared Inbox whose subject contains `[MISSING-BO][<claim>]`, from `MAIL_REPLY_FROM` only |
+
+**POC backend = the Outlook app on the bot's Windows machine** (pywin32 / COM). No app
+registration or admin consent is needed, but:
+- Outlook must be **open and signed in**, under the **same Windows user** that runs `uv run app.py`
+  (not as a Windows service).
+- The CHC shared mailbox must be added in Outlook, or you need Full Access to it.
+- Sending as the DL needs **Send As / Send on Behalf** permission on the DL.
+- Some companies show an Outlook "a program is trying to send e-mail" prompt (Object Model Guard).
+  If you see it, ask IT, or use the Graph/Power Automate route later.
+
+```bash
+uv sync                                         # installs pywin32 on Windows
+# .env: MAIL_BACKEND=outlook, MAIL_SHARED_MAILBOX=..., MAIL_DATACOPY_TO=..., (MAIL_SEND_ON_BEHALF=..., MAIL_REPLY_FROM=...)
+uv run mail_check.py                            # opens the shared Inbox, shows the newest 5 mails
+uv run mail_check.py --find CLM123456           # replies for a claim
+uv run mail_check.py --send-test CLM123456      # sends a real TEST request (asks first)
+```
+
+A reply only means someone answered. The SOP must still verify in PFIX (DB2) that the data is
+there before dropping the message. Test without Outlook: `MAIL_BACKEND=folder`, then
+`mailreq CLM1` / `mailcheck CLM1` with `MODEL=fake`. Simulate a reply by dropping
+`{"from": "...", "subject": "RE: [MISSING-BO][CLM1] ...", "body": "done"}` as a `.json` file into
+`./mailbox/inbox/`.
 
 ---
 

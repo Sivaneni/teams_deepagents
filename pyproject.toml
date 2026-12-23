@@ -12,4 +12,5 @@ dependencies = [
     "microsoft-agents-hosting-teams>=1.11.0",
     "psycopg[binary,pool]>=3.3.10",
     "python-dotenv>=1.2.4",
+    "pywin32>=308 ; sys_platform == 'win32'",
 ]

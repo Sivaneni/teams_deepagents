@@ -37,6 +37,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
 
+import mail_bridge
 import message_files
 
 MEMORY_DIR = "/memories/"
@@ -276,6 +277,43 @@ def _validate_files(copybook_text: str, source: str, files: list, data_format: s
     return "\n".join(head)
 
 
+# ---------------------------------------------------------------- mail (Missing BO data copy)
+async def send_datacopy_request(claim_id: str, details: str = "") -> str:
+    """Mail the data copy request (PROD -> PFIX) for a claim. A person must approve it first.
+
+    Args:
+        claim_id: the claim, e.g. "CLM123456". It goes into the subject token [MISSING-BO][claim_id].
+        details: optional extra lines for the mail body (e.g. which tables / what was found).
+    """
+    import asyncio
+    try:
+        return await asyncio.to_thread(mail_bridge.send_datacopy_request, claim_id, details)
+    except Exception as exc:  # COM / config problems -> tell the user
+        return f"ERROR: could not send the mail: {exc}"
+
+
+async def check_datacopy_reply(claim_id: str) -> str:
+    """Look in the shared mailbox for a reply to the data copy request of a claim.
+
+    A reply only means someone answered. Read the preview to see if they say the copy is done,
+    and never treat it as proof that the data is in PFIX.
+    """
+    import asyncio
+    try:
+        r = await asyncio.to_thread(mail_bridge.find_datacopy_replies, claim_id)
+    except Exception as exc:
+        return f"ERROR: could not read the mailbox: {exc}"
+    if not r["replies"]:
+        extra = f" (ignored replies from non-approved senders: {', '.join(r['ignored_senders'])})" \
+            if r["ignored_senders"] else ""
+        return f"No reply yet for {r['token']}{extra}."
+    lines = [f"{len(r['replies'])} reply/replies for {r['token']} (newest first):"]
+    for m in r["replies"]:
+        preview = " ".join(m["preview"].split())[:300]
+        lines.append(f"- {m['received']} from {m['from']}: {m['subject']}\n  {preview}")
+    return "\n".join(lines)
+
+
 SYSTEM_PROMPT = f"""You are a helpful assistant used from Microsoft Teams.
 Keep answers short and use Markdown sparingly.
 
@@ -323,6 +361,7 @@ def build_agent(checkpointer: BaseCheckpointSaver, store: BaseStore | None = Non
         routes={
             MEMORY_DIR: StoreBackend(
                 store=store,
+                
                 namespace=lambda rt: team_namespace(rt.context.team_id),
             ),
             "/skills/": FilesystemBackend(root_dir=SKILLS_DIR, virtual_mode=True),  # read-only below
@@ -331,12 +370,14 @@ def build_agent(checkpointer: BaseCheckpointSaver, store: BaseStore | None = Non
     return create_deep_agent(
         model=build_model(),
         tools=[get_current_time, send_notification, save_team_note,
-               copybook_layout, validate_copybook_data, list_message_files],
+               copybook_layout, validate_copybook_data, list_message_files,
+               send_datacopy_request, check_datacopy_reply],
         skills=["/skills/"],
         system_prompt=SYSTEM_PROMPT,
         interrupt_on={
             "send_notification": {"allowed_decisions": ["approve", "reject"]},
             "save_team_note": {"allowed_decisions": ["approve", "reject"]},
+            "send_datacopy_request": {"allowed_decisions": ["approve", "reject"]},
         },
         # built-in file tools may READ team memory but never WRITE it
         permissions=[
